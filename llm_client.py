@@ -45,8 +45,13 @@ class OpenAICompatibleLLM:
         *,
         temperature: float = 0.3,
         max_tokens: int = 4000,
+        timeout: float = 180.0,
     ) -> None:
-        self._client = OpenAI(api_key=api_key, base_url=base_url)
+        # A step normally takes 30-90 s; the timeout stops a stuck request
+        # from hanging the whole workflow (the SDK default is 10 minutes).
+        self._client = OpenAI(
+            api_key=api_key, base_url=base_url, timeout=timeout, max_retries=1
+        )
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens

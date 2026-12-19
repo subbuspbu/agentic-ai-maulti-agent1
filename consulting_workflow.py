@@ -8,13 +8,15 @@ Run:
 
 import argparse
 import sys
+import time
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 from langgraph.graph import END, START, StateGraph
 from openai import OpenAIError
 
 from agents import (
+    Node,
     WorkflowState,
     make_analyst,
     make_critic,
@@ -37,14 +39,26 @@ def build_graph(
     *,
     max_revisions: int = DEFAULT_MAX_REVISIONS,
     approval_threshold: int = DEFAULT_APPROVAL_THRESHOLD,
+    on_step_start: Callable[[str], None] | None = None,
 ):
     """Wire the four agents into a compiled LangGraph.
 
     The Critic routes back to the Analyst until it approves or the Analyst
     has revised ``max_revisions`` times, so the loop always terminates.
+    ``on_step_start(node_name)`` is called just before each agent runs.
     """
     if max_revisions < 0:
         raise ValueError("max_revisions must be 0 or more.")
+
+    def announced(name: str, node: Node) -> Node:
+        if on_step_start is None:
+            return node
+
+        def wrapper(state: WorkflowState) -> dict:
+            on_step_start(name)
+            return node(state)
+
+        return wrapper
 
     def route_after_critic(state: WorkflowState) -> Literal["analyst", "report"]:
         if state.get("approved"):
@@ -54,10 +68,10 @@ def build_graph(
         return "analyst"
 
     graph = StateGraph(WorkflowState)
-    graph.add_node("researcher", make_researcher(llm))
-    graph.add_node("analyst", make_analyst(llm))
-    graph.add_node("critic", make_critic(llm, approval_threshold))
-    graph.add_node("report", make_reporter(llm))
+    graph.add_node("researcher", announced("researcher", make_researcher(llm)))
+    graph.add_node("analyst", announced("analyst", make_analyst(llm)))
+    graph.add_node("critic", announced("critic", make_critic(llm, approval_threshold)))
+    graph.add_node("report", announced("report", make_reporter(llm)))
 
     graph.add_edge(START, "researcher")
     graph.add_edge("researcher", "analyst")
@@ -96,6 +110,12 @@ STEP_LABELS = {
     "critic": "Critic Agent reviewed the analysis",
     "report": "Report Agent produced the client report",
 }
+START_LABELS = {
+    "researcher": "Researcher Agent is gathering evidence",
+    "analyst": "Analyst Agent is writing the analysis",
+    "critic": "Critic Agent is reviewing the analysis",
+    "report": "Report Agent is writing the client report",
+}
 
 
 def main() -> int:
@@ -119,10 +139,17 @@ def main() -> int:
     if args.max_revisions < 0:
         parser.error("--max-revisions must be 0 or more.")
 
+    step_started = time.monotonic()
+
+    def announce(name: str) -> None:
+        nonlocal step_started
+        step_started = time.monotonic()
+        print(f"... {START_LABELS[name]} (usually 30-90 s)", file=sys.stderr, flush=True)
+
     try:
         llm = llm_from_env()
         app = build_graph(llm, max_revisions=args.max_revisions,
-                          approval_threshold=args.threshold)
+                          approval_threshold=args.threshold, on_step_start=announce)
         state: WorkflowState = {}
         initial = {"question": args.question, "revision_count": 0, "trace": []}
         for state in app.stream(initial, _run_config(args.max_revisions),
@@ -135,8 +162,14 @@ def main() -> int:
                 line += f" (revision {state['revision_count']})"
             if step == "critic":
                 critique = state["critique"]
-                verdict = "approved" if critique["approved"] else "sent back"
+                if critique["approved"]:
+                    verdict = "approved"
+                elif state.get("revision_count", 0) >= args.max_revisions:
+                    verdict = "not approved, revision limit reached"
+                else:
+                    verdict = "sent back"
                 line += f": score {critique['score']}/10, {verdict}"
+            line += f" [{time.monotonic() - step_started:.0f}s]"
             print(line, file=sys.stderr, flush=True)
     except (OpenAIError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
